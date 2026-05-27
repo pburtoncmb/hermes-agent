@@ -7244,6 +7244,42 @@ class AIAgent:
                     )
                     return self._run_codex_create_stream_fallback(api_kwargs, client=active_client)
                 raise
+            except TypeError as exc:
+                err_text = str(exc)
+                if (
+                    "'NoneType' object is not iterable" in err_text
+                    and (collected_output_items or self._codex_streamed_text_parts)
+                ):
+                    # OpenAI SDK 2.24.0 can crash while parsing the final
+                    # Codex response.completed frame when that frame carries
+                    # output=null, even though earlier stream events already
+                    # contained the completed output item/text. Preserve the
+                    # usable response instead of failing the whole agent turn.
+                    if collected_output_items:
+                        output = list(collected_output_items)
+                    else:
+                        assembled = "".join(self._codex_streamed_text_parts)
+                        output = [SimpleNamespace(
+                            type="message",
+                            role="assistant",
+                            status="completed",
+                            content=[SimpleNamespace(type="output_text", text=assembled)],
+                        )]
+                    logger.warning(
+                        "Codex Responses stream parser hit %s; synthesized "
+                        "terminal response from %d output item(s), %d streamed chars. %s",
+                        err_text,
+                        len(collected_output_items),
+                        sum(len(p) for p in self._codex_streamed_text_parts),
+                        self._client_log_context(),
+                    )
+                    return SimpleNamespace(
+                        id=None,
+                        object="response",
+                        status="completed",
+                        output=output,
+                    )
+                raise
 
     def _run_codex_create_stream_fallback(self, api_kwargs: dict, client: Any = None):
         """Fallback path for stream completion edge cases on Codex-style Responses backends."""
