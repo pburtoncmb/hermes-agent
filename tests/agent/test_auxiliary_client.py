@@ -2150,6 +2150,75 @@ class TestCodexAuxiliaryAdapterTimeout:
 
         assert response.choices[0].message.content == "Recovered Title"
 
+    def test_recovers_when_sdk_crashes_on_none_final_output_after_streaming_items(self):
+        """SDK may raise TypeError while finalizing response.output=None.
+
+        The Codex backend can already have streamed usable output_item.done
+        events before the SDK trips over a final response whose output is None.
+        Compression must recover from collected events instead of surfacing the
+        misleading "'NoneType' object is not iterable" crash.
+        """
+
+        streamed_item = SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="Recovered Summary")],
+        )
+
+        class NoneFinalOutputCrashStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def __iter__(self):
+                yield SimpleNamespace(type="response.output_item.done", item=streamed_item)
+                raise TypeError("'NoneType' object is not iterable")
+
+            def get_final_response(self):
+                raise TypeError("'NoneType' object is not iterable")
+
+        class FakeResponses:
+            def stream(self, **kwargs):
+                return NoneFinalOutputCrashStream()
+
+        fake_client = SimpleNamespace(responses=FakeResponses())
+        adapter = _CodexCompletionsAdapter(fake_client, "gpt-5.5")
+
+        response = adapter.create(messages=[{"role": "user", "content": "summarize"}])
+
+        assert response.choices[0].message.content == "Recovered Summary"
+
+    def test_recovers_when_sdk_reports_missing_completed_event_after_streaming_items(self):
+        streamed_item = SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="Recovered Without Completed")],
+        )
+
+        class MissingCompletedStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def __iter__(self):
+                return iter([SimpleNamespace(type="response.output_item.done", item=streamed_item)])
+
+            def get_final_response(self):
+                raise RuntimeError("Didn't receive a `response.completed` event.")
+
+        class FakeResponses:
+            def stream(self, **kwargs):
+                return MissingCompletedStream()
+
+        fake_client = SimpleNamespace(responses=FakeResponses())
+        adapter = _CodexCompletionsAdapter(fake_client, "gpt-5.5")
+
+        response = adapter.create(messages=[{"role": "user", "content": "summarize"}])
+
+        assert response.choices[0].message.content == "Recovered Without Completed"
+
     def test_forwards_timeout_to_responses_stream(self):
         class FakeStream:
             def __enter__(self):

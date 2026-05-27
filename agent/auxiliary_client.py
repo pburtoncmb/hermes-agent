@@ -781,21 +781,51 @@ class _CodexCompletionsAdapter:
                 timeout_timer.start()
             _check_cancelled()
             with self._client.responses.stream(**resp_kwargs) as stream:
-                for _event in stream:
-                    _check_cancelled()
-                    _etype = getattr(_event, "type", "")
-                    if _etype == "response.output_item.done":
-                        _done = getattr(_event, "item", None)
-                        if _done is not None:
-                            collected_output_items.append(_done)
-                    elif "output_text.delta" in _etype:
-                        _delta = getattr(_event, "delta", "")
-                        if _delta:
-                            collected_text_deltas.append(_delta)
-                    elif "function_call" in _etype:
-                        has_function_calls = True
+                try:
+                    for _event in stream:
+                        _check_cancelled()
+                        _etype = getattr(_event, "type", "")
+                        if _etype == "response.output_item.done":
+                            _done = getattr(_event, "item", None)
+                            if _done is not None:
+                                collected_output_items.append(_done)
+                        elif "output_text.delta" in _etype:
+                            _delta = getattr(_event, "delta", "")
+                            if _delta:
+                                collected_text_deltas.append(_delta)
+                        elif "function_call" in _etype:
+                            has_function_calls = True
+                except TypeError as exc:
+                    # The ChatGPT Codex backend can emit a final SSE event with
+                    # ``response.output = None``.  Some OpenAI SDK builds then
+                    # crash inside their streaming accumulator while iterating
+                    # ``response.output`` even though useful output_item.done /
+                    # output_text.delta events were already delivered.  Recover
+                    # from those collected events instead of letting context
+                    # compression die with "'NoneType' object is not iterable".
+                    if not (
+                        "NoneType" in str(exc)
+                        and "iterable" in str(exc)
+                        and (collected_output_items or collected_text_deltas)
+                    ):
+                        raise
+                    logger.debug(
+                        "Codex auxiliary: recovering from SDK None output stream finalization "
+                        "using %d output items and %d text deltas",
+                        len(collected_output_items), len(collected_text_deltas),
+                    )
                 _check_cancelled()
-                final = stream.get_final_response()
+                try:
+                    final = stream.get_final_response()
+                except (TypeError, RuntimeError) as exc:
+                    err = str(exc)
+                    recoverable_finalization_error = (
+                        ("NoneType" in err and "iterable" in err)
+                        or "Didn't receive a `response.completed` event" in err
+                    )
+                    if not (recoverable_finalization_error and (collected_output_items or collected_text_deltas)):
+                        raise
+                    final = SimpleNamespace(output=None, usage=None)
 
             # Backfill empty output from collected stream events
             _output = getattr(final, "output", None)
